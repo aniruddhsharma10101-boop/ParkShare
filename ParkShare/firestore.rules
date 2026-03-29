@@ -1,0 +1,108 @@
+// firestore.rules
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ── Helpers ────────────────────────────────────────────────────────────
+    function isAuth() {
+      return request.auth != null;
+    }
+    function isOwner(uid) {
+      return isAuth() && request.auth.uid == uid;
+    }
+    function isParticipant(doc) {
+      return isAuth() && request.auth.uid in doc.data.participants;
+    }
+
+    // ── Users ──────────────────────────────────────────────────────────────
+    match /users/{userId} {
+      // Anyone authenticated can read public profiles
+      allow read: if isAuth();
+      // Only the user can create/update their own profile
+      allow create: if isOwner(userId);
+      allow update: if isOwner(userId)
+        && !request.resource.data.diff(resource.data).affectedKeys()
+            .hasAny(['stripeCustomerId', 'stripeAccountId', 'rating', 'reviewCount']);
+      allow delete: if false;
+    }
+
+    // ── Parking Spaces ─────────────────────────────────────────────────────
+    match /parking_spaces/{spaceId} {
+      // Anyone can read active listings
+      allow read: if isAuth();
+      // Only authenticated users can create
+      allow create: if isAuth()
+        && request.resource.data.hostId == request.auth.uid
+        && request.resource.data.isActive is bool
+        && request.resource.data.pricing is map;
+      // Only the host can update/delete
+      allow update: if isAuth()
+        && resource.data.hostId == request.auth.uid;
+      allow delete: if isAuth()
+        && resource.data.hostId == request.auth.uid;
+    }
+
+    // ── Bookings ───────────────────────────────────────────────────────────
+    match /bookings/{bookingId} {
+      // Renter and host can read their bookings
+      allow read: if isAuth()
+        && (resource.data.renterId == request.auth.uid
+            || resource.data.hostId == request.auth.uid);
+      // Authenticated users can create bookings as renter
+      allow create: if isAuth()
+        && request.resource.data.renterId == request.auth.uid
+        && request.resource.data.status == 'pending';
+      // Only host or renter can update (via Cloud Functions for payment fields)
+      allow update: if isAuth()
+        && (resource.data.renterId == request.auth.uid
+            || resource.data.hostId == request.auth.uid)
+        // Protect payment fields - must be updated by Cloud Functions
+        && !request.resource.data.diff(resource.data).affectedKeys()
+            .hasAny(['paymentStatus', 'paymentIntentId', 'razorpayOrderId', 'razorpayPaymentId']);
+      allow delete: if false;
+    }
+
+    // ── Reviews ────────────────────────────────────────────────────────────
+    match /reviews/{reviewId} {
+      allow read: if isAuth();
+      allow create: if isAuth()
+        && request.resource.data.reviewerId == request.auth.uid
+        && request.resource.data.rating >= 1
+        && request.resource.data.rating <= 5;
+      allow update, delete: if false;
+    }
+
+    // ── Conversations ──────────────────────────────────────────────────────
+    match /conversations/{conversationId} {
+      allow read, update: if isParticipant(resource);
+      allow create: if isAuth()
+        && request.auth.uid in request.resource.data.participants;
+
+      // Messages subcollection
+      match /messages/{messageId} {
+        allow read: if isAuth()
+          && request.auth.uid in get(/databases/$(database)/documents/conversations/$(conversationId)).data.participants;
+        allow create: if isAuth()
+          && request.auth.uid in get(/databases/$(database)/documents/conversations/$(conversationId)).data.participants
+          && request.resource.data.user._id == request.auth.uid;
+        allow update, delete: if false;
+      }
+    }
+
+    // ── Transactions ───────────────────────────────────────────────────────
+    match /transactions/{txId} {
+      // Users can read their own transactions
+      allow read: if isAuth() && resource.data.userId == request.auth.uid;
+      // Only Cloud Functions (admin SDK) can write
+      allow write: if false;
+    }
+
+    // ── Notifications ──────────────────────────────────────────────────────
+    match /notifications/{notifId} {
+      allow read: if isAuth() && resource.data.userId == request.auth.uid;
+      allow update: if isAuth() && resource.data.userId == request.auth.uid
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['read']);
+      allow write: if false;
+    }
+  }
+}
